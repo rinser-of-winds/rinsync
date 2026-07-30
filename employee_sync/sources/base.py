@@ -5,14 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Protocol, runtime_checkable
 
-from employee_sync.models import Employee
+from employee_sync.models import Record
 
 
 @runtime_checkable
-class EmployeeSource(Protocol):
-    """Anything that can yield canonical employee records."""
+class RecordSource(Protocol):
+    """Anything that can yield the records of one mirror table."""
 
     name: str
 
-    def fetch(self) -> Iterable[Employee]:
-        """Read every employee currently known to the upstream system."""
+    def fetch(self) -> Iterable[Record]:
+        """Read every record currently known to the upstream system."""

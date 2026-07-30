@@ -1,0 +1,62 @@
+# Criteria for the LDAP and MSSQL connections.
+#
+# This file is meant to be edited by hand: add, remove or comment out entries of the
+# `criteria` lists to change what is read. Clauses are combined with `combine`
+# ("and" is the default, "or" is the alternative) -- into an LDAP filter for the
+# directory and into a SQL WHERE clause for the HR database. Connection endpoints and
+# credentials are *not* here; they come from the environment / .env.
+#
+# Copy to sync.toml (or point at it with --criteria / CRITERIA_FILE).
+
+[ldap.employees]
+# Defaults to LDAP_BASE_DN when omitted.
+base_dn = "ou=people,dc=example,dc=com"
+combine = "and"
+criteria = [
+  "(objectClass=person)",
+  "(employeeNumber=*)",
+  "(!(employeeType=contractor))",
+  # "(|(department=Engineering)(department=Research))",
+]
+page_size = 500
+
+# Directory attribute -> mirror column. Remove the block to keep the defaults.
+[ldap.employees.attributes]
+employeeNumber = "employee_id"
+uid            = "username"
+mail           = "email"
+displayName    = "display_name"
+title          = "title"
+
+# LDAP is only asked for departments if this section is present.
+[ldap.departments]
+base_dn = "ou=departments,dc=example,dc=com"
+criteria = ["(objectClass=organizationalUnit)"]
+
+[ldap.departments.attributes]
+ou          = "department_id"
+description = "name"
+
+[hr.employees]
+combine = "and"
+criteria = [
+  "e.EmployeeNumber IS NOT NULL",
+  "(e.TerminationDate IS NULL OR e.TerminationDate > DATEADD(day, -30, SYSUTCDATETIME()))",
+  # "e.LegalEntity IN ('DE01', 'DE02')",
+]
+
+[hr.departments]
+criteria = ["d.IsActive = 1"]
+
+[hr.positions]
+criteria = ["p.IsActive = 1"]
+# `select` overrides the built-in query; keep the column aliases and {where}.
+# select = """
+# SELECT CAST(p.PositionId AS NVARCHAR(64)) AS position_id, ...
+# FROM dbo.Position AS p
+# {where}
+# """
+
+# Set enabled = false to switch a source off entirely, e.g.:
+# [hr.positions]
+# enabled = false

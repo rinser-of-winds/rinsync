@@ -1,8 +1,9 @@
-"""Read employees from LDAP using the official ldap3 client.
+"""Read mirror records from LDAP using the official ldap3 client.
 
-The connection is always encrypted: either LDAPS (ldaps:// URI) or StartTLS on a plain
-connection, with server certificate validation delegated to the standard-library ssl
-module through ldap3's Tls wrapper.
+The connection is always encrypted: either LDAPS (`ldaps://` URI) or StartTLS on a plain
+connection, with certificate validation delegated to the standard-library ssl module
+through ldap3's Tls wrapper. Which entries are read, and which attributes map to which
+mirror column, comes from the criteria file rather than from this module.
 """
 
 from __future__ import annotations
@@ -14,40 +15,37 @@ from typing import Any
 from ldap3 import SIMPLE, Connection, Server, Tls
 
 from employee_sync.config import LdapConfig
-from employee_sync.models import Employee
-
-ATTRIBUTE_MAP: dict[str, str] = {
-    "employeeNumber": "employee_id",
-    "uid": "username",
-    "mail": "email",
-    "displayName": "display_name",
-    "department": "department",
-    "title": "title",
-}
+from employee_sync.criteria import LdapSearch
+from employee_sync.models import Record
 
 
 class LdapSource:
-    """Identity attributes as maintained in the directory."""
+    """One configured directory search, yielding records of a single mirror table."""
 
     name = "ldap"
 
-    def __init__(self, config: LdapConfig) -> None:
+    def __init__(self, config: LdapConfig, search: LdapSearch, record: type[Record]) -> None:
+        if not search.base_dn:
+            raise ValueError(f"LDAP search for {record.__name__} has no base_dn")
         self._config = config
+        self._search = search
+        self._record = record
+        self._key = record.field_names()[0]
 
-    def fetch(self) -> Iterator[Employee]:
+    def fetch(self) -> Iterator[Record]:
         connection = self._open()
         try:
             entries = connection.extend.standard.paged_search(
-                search_base=self._config.base_dn,
-                search_filter=self._config.search_filter,
-                attributes=list(ATTRIBUTE_MAP),
-                paged_size=self._config.page_size,
+                search_base=self._search.base_dn,
+                search_filter=self._search.search_filter,
+                attributes=list(self._search.attributes),
+                paged_size=self._search.page_size,
                 generator=True,
             )
             for entry in entries:
-                employee = self._to_employee(entry)
-                if employee is not None:
-                    yield employee
+                record = self._to_record(entry)
+                if record is not None:
+                    yield record
         finally:
             connection.unbind()
 
@@ -73,15 +71,17 @@ class LdapSource:
         connection.bind()
         return connection
 
-    @staticmethod
-    def _to_employee(entry: dict[str, Any]) -> Employee | None:
+    def _to_record(self, entry: dict[str, Any]) -> Record | None:
         if entry.get("type") != "searchResEntry":
             return None
         attributes = entry.get("attributes", {})
-        row = {field: _single(attributes.get(key)) for key, field in ATTRIBUTE_MAP.items()}
-        if not row.get("employee_id"):
+        row = {
+            column: _single(attributes.get(attribute))
+            for attribute, column in self._search.attributes.items()
+        }
+        if not row.get(self._key):
             return None
-        return Employee.from_mapping(row)
+        return self._record.from_mapping(row)
 
 
 def _single(value: Any) -> str | None:

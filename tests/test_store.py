@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from employee_sync.models import Employee
+from employee_sync.models import LEAD, Department, Employee, Position
+from employee_sync.schema import DEPARTMENTS, EMPLOYEES, POSITIONS
 from employee_sync.store import SqliteStore
 
 
@@ -12,19 +13,81 @@ def make_store(tmp_path: Path) -> SqliteStore:
     return store
 
 
-def test_upsert_is_idempotent_and_updates(tmp_path: Path) -> None:
+def test_unchanged_records_are_not_reversioned(tmp_path: Path) -> None:
     store = make_store(tmp_path)
-    store.upsert([Employee(employee_id="1", username="ada", title="Engineer")])
-    store.upsert([Employee(employee_id="1", username="ada", title="Staff Engineer")])
+    employee = Employee(employee_id="1", username="ada", title="Engineer")
 
-    employees = store.employees()
-    assert len(employees) == 1
-    assert employees[0].title == "Staff Engineer"
+    first = store.apply(EMPLOYEES, [employee])
+    second = store.apply(EMPLOYEES, [employee])
+
+    assert (first.opened, first.superseded, first.closed) == (1, 0, 0)
+    assert (second.opened, second.superseded, second.closed) == (0, 0, 0)
+    assert len(store.history(EMPLOYEES)) == 1
 
 
-def test_deactivate_missing(tmp_path: Path) -> None:
+def test_change_closes_the_old_version_and_opens_a_new_one(tmp_path: Path) -> None:
     store = make_store(tmp_path)
-    store.upsert([Employee(employee_id="1"), Employee(employee_id="2")])
+    store.apply(EMPLOYEES, [Employee(employee_id="1", title="Engineer")], timestamp="2026-01-01")
+    store.apply(EMPLOYEES, [Employee(employee_id="1", title="Staff")], timestamp="2026-02-01")
 
-    assert store.deactivate_missing(["1"]) == 1
-    assert {e.employee_id: e.active for e in store.employees()} == {"1": True, "2": False}
+    history = store.history(EMPLOYEES, employee_id="1")
+    assert list(history["title"]) == ["Engineer", "Staff"]
+    assert list(history["valid_from"]) == ["2026-01-01", "2026-02-01"]
+    assert history["valid_to"].tolist()[0] == "2026-02-01"
+    assert history["valid_to"].isna().tolist() == [False, True]
+
+    assert list(store.frame(EMPLOYEES, as_of="2026-01-15")["title"]) == ["Engineer"]
+    assert list(store.frame(EMPLOYEES)["title"]) == ["Staff"]
+
+
+def test_vanished_records_are_closed_not_deleted(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.apply(
+        EMPLOYEES,
+        [Employee(employee_id="1"), Employee(employee_id="2")],
+        timestamp="2026-01-01",
+    )
+
+    changes = store.apply(EMPLOYEES, [Employee(employee_id="1")], timestamp="2026-03-01")
+
+    assert changes.closed == 1
+    assert list(store.frame(EMPLOYEES).index) == ["1"]
+    assert len(store.history(EMPLOYEES, employee_id="2")) == 1
+
+
+def test_department_tree_and_positions(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.apply(
+        DEPARTMENTS,
+        [
+            Department(department_id="root", name="Company"),
+            Department(department_id="eng", name="Engineering", parent_department_id="root"),
+        ],
+    )
+    store.apply(EMPLOYEES, [Employee(employee_id="1", display_name="Ada")])
+    store.apply(
+        POSITIONS,
+        [
+            Position(position_id="eng-lead", department_id="eng", role=LEAD, employee_id="1"),
+            Position(position_id="eng-1", department_id="eng", employee_id=None),
+        ],
+    )
+
+    directory = store.directory().set_index("employee_id")
+    assert directory.loc["1", "department_name"] == "Engineering"
+    assert directory.loc["1", "manager_id"] == "1"
+    assert directory.loc["1", "role"] == LEAD
+    assert store.hierarchy_cycles() == []
+
+
+def test_hierarchy_cycles_are_reported(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.apply(
+        DEPARTMENTS,
+        [
+            Department(department_id="a", parent_department_id="b"),
+            Department(department_id="b", parent_department_id="a"),
+        ],
+    )
+
+    assert sorted(store.hierarchy_cycles()) == ["a", "b"]

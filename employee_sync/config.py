@@ -1,10 +1,16 @@
-"""Configuration, read from the environment (optionally seeded from a .env file)."""
+"""Connection configuration, read from the environment (optionally from a .env file).
+
+Only endpoints and secrets live here; *what* to read from LDAP and MSSQL is declared in
+the criteria file (see `employee_sync.criteria`).
+"""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+DEFAULT_CRITERIA_FILE = "sync.toml"
 
 
 class ConfigError(RuntimeError):
@@ -33,12 +39,12 @@ def _required(name: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class LdapConfig:
+    """Where and how to bind; searches themselves come from the criteria file."""
+
     uri: str
     bind_dn: str
     password: str
     base_dn: str
-    search_filter: str = "(objectClass=person)"
-    page_size: int = 500
     ca_certs_file: str | None = None
 
     @classmethod
@@ -48,8 +54,6 @@ class LdapConfig:
             bind_dn=_required("LDAP_BIND_DN"),
             password=_required("LDAP_PASSWORD"),
             base_dn=_required("LDAP_BASE_DN"),
-            search_filter=os.environ.get("LDAP_FILTER", "(objectClass=person)"),
-            page_size=int(os.environ.get("LDAP_PAGE_SIZE", "500")),
             ca_certs_file=os.environ.get("LDAP_CA_CERTS") or None,
         )
 
@@ -90,14 +94,25 @@ class GraphQLConfig:
 @dataclass(frozen=True, slots=True)
 class Config:
     sqlite_path: Path
+    criteria_path: Path
     ldap: LdapConfig | None
     hr: HrConfig | None
     graphql: GraphQLConfig | None
 
     @classmethod
-    def from_env(cls, *, need_ldap: bool, need_hr: bool, need_graphql: bool) -> Config:
+    def from_env(
+        cls,
+        *,
+        need_ldap: bool,
+        need_hr: bool,
+        need_graphql: bool,
+        criteria_path: str | Path | None = None,
+    ) -> Config:
         return cls(
             sqlite_path=Path(os.environ.get("SQLITE_PATH", "employees.db")),
+            criteria_path=Path(
+                criteria_path or os.environ.get("CRITERIA_FILE", DEFAULT_CRITERIA_FILE)
+            ),
             ldap=LdapConfig.from_env() if need_ldap else None,
             hr=HrConfig.from_env() if need_hr else None,
             graphql=GraphQLConfig.from_env() if need_graphql else None,

@@ -3,65 +3,127 @@
 Synchronizes employee data between a local SQLite mirror and a remote GraphQL interface.
 The mirror is filled from two upstream systems of record:
 
+- **HR database (MSSQL)** -- employment and org facts (department tree, positions,
+  titles, terminations), via `pyodbc`.
 - **LDAP** -- identity attributes (`uid`, `mail`, `displayName`, ...), via `ldap3`.
-- **HR database (MSSQL)** -- employment facts (department, title, manager, termination),
-  via `pyodbc`.
 
 ```
-LDAP ---\                            (diff)
-          >--> SQLite mirror -----------------> GraphQL API
-MSSQL --/
+MSSQL --\                                     (diff)
+          >--> temporal SQLite mirror ------------------> GraphQL API
+LDAP ---/       (valid_from / valid_to)
 ```
 
-HR wins on conflicts; LDAP only fills fields HR left empty. The mirror is the single
-truth the push diffs against, so only genuine changes are sent upstream.
+HR wins on conflicts; LDAP only fills fields HR left empty.
+
+## Everything is versioned, nothing is overwritten
+
+All three mirror tables are slowly-changing-dimension type 2: a row is never updated in
+place and never deleted. Each version carries `valid_from` and `valid_to`, the current
+one having `valid_to IS NULL`. A change closes the old version and opens a new one at the
+same instant, so every modification that passes the mirror stays traceable:
+
+```sql
+-- the state at any point in time
+SELECT * FROM employees
+WHERE valid_from <= :t AND (valid_to IS NULL OR valid_to > :t);
+```
+
+The `*_current` views (`employees_current`, `departments_current`, `positions_current`)
+expose the open versions, and `employee_directory_current` flattens employee, department
+and manager for everyday queries. Unchanged records are left completely untouched, so the
+history contains real changes only.
+
+## Organizational structure
+
+| Table | Meaning |
+| --- | --- |
+| `departments` | tree nodes; `parent_department_id` is the single superior department |
+| `positions` | seats in a department: `role = 'lead'` (at most one, enforced by a partial unique index) or `role = 'member'` (many), each optionally occupied by an employee |
+| `employees` | the people; their department and manager follow from the position they occupy |
+
+An org change is therefore one new `positions` version, not a rewrite of employee rows.
+`employee-sync check` (and every `pull`) verifies with a recursive CTE that the
+department graph is still a tree.
+
+## Configuration
+
+Two files, deliberately separated:
+
+- **`.env` (or the real environment)** -- endpoints and secrets. Copy `.env.example`.
+- **`sync.toml`** -- *what* to read. Copy `sync.toml.example` and edit it in any text
+  editor; no code change is needed to add or drop criteria.
+
+```toml
+[ldap.employees]
+combine = "and"                       # or "or"
+criteria = [
+  "(objectClass=person)",
+  "(employeeNumber=*)",
+  "(!(employeeType=contractor))",     # -> (&(objectClass=person)(employeeNumber=*)(!(...)))
+]
+
+[hr.employees]
+criteria = [
+  "e.TerminationDate IS NULL",        # -> WHERE (e.TerminationDate IS NULL) AND (...)
+  "e.LegalEntity IN ('DE01', 'DE02')",
+]
+```
+
+Every mirror table has its own `[ldap.<table>]` / `[hr.<table>]` section, each accepting
+`criteria`, `combine`, an attribute map (LDAP) or a `select` override with a `{where}`
+placeholder (HR), and `enabled = false` to switch that source off. Missing sections fall
+back to the built-in defaults in `employee_sync/criteria.py`.
+
+Transport encryption is mandatory: the LDAP URI is either `ldaps://` or upgraded with
+StartTLS (certificates validated against `LDAP_CA_CERTS`), and `HR_ODBC_DSN` is rejected
+unless it requests `Encrypt=yes`.
 
 ## Dependencies
 
 `pandas`, `requests`, `ldap3`, `pyodbc` -- everything else is standard library
-(`sqlite3`, `ssl`, `argparse`, `dataclasses`). `pyodbc` additionally needs a system
-ODBC driver, e.g. `msodbcsql18` ("ODBC Driver 18 for SQL Server").
+(`sqlite3`, `tomllib`, `ssl`, `argparse`, `dataclasses`), which is why Python 3.11+ is
+required. `pyodbc` additionally needs a system ODBC driver, e.g. `msodbcsql18`
+("ODBC Driver 18 for SQL Server").
 
 ```bash
-python -m venv .venv && . .venv/bin/activate
+python3.11 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 ```
-
-## Configuration
-
-Copy `.env.example` to `.env` and fill it in; every value can also come from the real
-environment, which takes precedence. Transport encryption is mandatory: the LDAP URI is
-either `ldaps://` or upgraded with StartTLS (certificates validated against
-`LDAP_CA_CERTS`), and `HR_ODBC_DSN` is rejected unless it requests `Encrypt=yes`.
 
 ## Usage
 
 ```bash
-employee-sync pull              # LDAP + HR  -> SQLite
-employee-sync push --dry-run    # report what differs remotely
-employee-sync push              # SQLite -> GraphQL
-employee-sync sync              # pull, then push
-employee-sync show              # dump the mirror
+employee-sync pull                      # MSSQL + LDAP -> mirror (new versions)
+employee-sync push --dry-run            # report what differs remotely
+employee-sync push                      # mirror -> GraphQL
+employee-sync sync                      # pull, then push
+employee-sync show                      # flattened current directory
+employee-sync show --table positions    # one table, current versions
+employee-sync show --table employees --as-of 2026-01-01T00:00:00+00:00
+employee-sync history employees 4711    # every version of one record
+employee-sync check                     # department tree sanity check
 ```
 
-`pull --keep-missing` leaves employees that disappeared upstream untouched; by default
-they are marked `active = 0` rather than deleted.
+`--table` restricts any sync command to a single table, `--keep-missing` leaves the
+versions of records that vanished upstream open instead of closing them, and
+`--criteria path.toml` picks a different criteria file.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `employee_sync/models.py` | the canonical `Employee` record |
-| `employee_sync/config.py` | environment-driven configuration |
+| `employee_sync/models.py` | the canonical `Employee`, `Department`, `Position` records |
+| `employee_sync/schema.py` | temporal DDL, views, table specs, tree check |
+| `employee_sync/store.py` | versioned reads/writes, `as_of` and history queries |
+| `employee_sync/criteria.py` | the `sync.toml` criteria and default queries |
+| `employee_sync/config.py` | environment-driven endpoints and secrets |
 | `employee_sync/sources/` | LDAP and HR (MSSQL) readers |
-| `employee_sync/store.py` | SQLite schema, upserts, pandas views |
-| `employee_sync/graphql.py` | GraphQL queries/mutations over `requests` |
+| `employee_sync/graphql.py` | GraphQL documents generated from the table specs |
 | `employee_sync/sync.py` | merge, diff and the `Synchronizer` |
 | `employee_sync/cli.py` | `employee-sync` command line |
 
-The GraphQL document names in `graphql.py` (`employees`, `upsertEmployees`) and the SQL
-in `sources/hr.py` are placeholders shaped after a conventional schema -- point them at
-the real ones before use.
+The GraphQL document names (`employees`, `upsertEmployees`, ...) and the default HR SQL
+are shaped after a conventional schema -- point them at the real ones before use.
 
 ## Development
 

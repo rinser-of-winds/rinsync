@@ -1,40 +1,60 @@
-"""The local SQLite mirror of employee data."""
+"""The local SQLite mirror: temporal (valid_from / valid_to) storage of every table."""
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from employee_sync.models import Employee
+from employee_sync.models import Record
+from employee_sync.schema import (
+    AS_OF_PREDICATE,
+    CYCLE_QUERY,
+    DDL,
+    TABLES,
+    VALID_FROM,
+    VALID_TO,
+    TableSpec,
+)
 
-TABLE = "employees"
 
-SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS {TABLE} (
-    employee_id  TEXT PRIMARY KEY,
-    username     TEXT,
-    email        TEXT,
-    display_name TEXT,
-    department   TEXT,
-    title        TEXT,
-    manager_id   TEXT,
-    cost_center  TEXT,
-    active       INTEGER NOT NULL DEFAULT 1,
-    updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS employees_username_idx ON {TABLE} (username);
-"""
+@dataclass(frozen=True, slots=True)
+class ChangeCounts:
+    """What one `apply` did to a table, in versions rather than rows."""
 
-COLUMNS = Employee.field_names()
+    opened: int = 0
+    superseded: int = 0
+    closed: int = 0
+
+    def __add__(self, other: ChangeCounts) -> ChangeCounts:
+        return ChangeCounts(
+            opened=self.opened + other.opened,
+            superseded=self.superseded + other.superseded,
+            closed=self.closed + other.closed,
+        )
+
+
+def now() -> str:
+    """A single timestamp format is used for every temporal bound, UTC and sortable."""
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _stored(value: Any) -> Any:
+    if isinstance(value, bool):
+        return int(value)
+    if value is None or isinstance(value, (int, float, str, bytes)):
+        return value
+    return str(value)
 
 
 class SqliteStore:
-    """Read/write access to the mirror; every write is a single transaction."""
+    """Read/write access to the mirror. Writes never overwrite: they close and reopen."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -47,67 +67,171 @@ class SqliteStore:
 
     def initialize(self) -> None:
         with closing(self.connect()) as connection, connection:
-            connection.executescript(SCHEMA)
+            connection.executescript(DDL)
 
-    def upsert(self, employees: Iterable[Employee]) -> int:
-        """Insert or update employees, keyed on employee_id. Returns rows written."""
-        rows = [
-            tuple(
-                int(value) if isinstance(value, bool) else value
-                for value in (employee.as_dict()[column] for column in COLUMNS)
-            )
-            for employee in employees
-        ]
-        if not rows:
-            return 0
-        placeholders = ", ".join("?" for _ in COLUMNS)
-        assignments = ", ".join(f"{column} = excluded.{column}" for column in COLUMNS[1:])
-        statement = (
-            f"INSERT INTO {TABLE} ({', '.join(COLUMNS)}) VALUES ({placeholders}) "
-            f"ON CONFLICT(employee_id) DO UPDATE SET {assignments}, "
-            "updated_at = datetime('now')"
+    def apply(
+        self,
+        spec: TableSpec,
+        incoming: Iterable[Record],
+        *,
+        close_missing: bool = True,
+        timestamp: str | None = None,
+    ) -> ChangeCounts:
+        """Version `incoming` into `spec`'s table.
+
+        New keys open a version, changed attributes close the old version and open a new
+        one at the same instant, unchanged rows are left completely untouched, and keys
+        that vanished upstream are closed when `close_missing` is set.
+        """
+        moment = timestamp or now()
+        rows = {self._key_of(spec, record): record for record in incoming}
+        with closing(self.connect()) as connection, connection:
+            open_versions = self._open_versions(connection, spec)
+            to_open: list[Record] = []
+            superseded: list[tuple[str, ...]] = []
+            for key, record in rows.items():
+                stored = open_versions.get(key)
+                values = self._attributes_of(spec, record)
+                if stored is None:
+                    to_open.append(record)
+                elif stored != values:
+                    superseded.append(key)
+                    to_open.append(record)
+            vanished = [key for key in open_versions if key not in rows] if close_missing else []
+
+            self._close(connection, spec, superseded + vanished, moment)
+            self._open(connection, spec, to_open, moment)
+        return ChangeCounts(
+            opened=len(to_open), superseded=len(superseded), closed=len(vanished)
         )
-        with closing(self.connect()) as connection, connection:
-            connection.executemany(statement, rows)
-        return len(rows)
 
-    def deactivate_missing(self, seen_ids: Iterable[str]) -> int:
-        """Mark employees absent from the upstream systems as inactive."""
-        ids = list(dict.fromkeys(seen_ids))
-        if not ids:
-            return 0
-        placeholders = ", ".join("?" for _ in ids)
+    def close_all(self, spec: TableSpec, timestamp: str | None = None) -> int:
+        """Close every open version of a table, e.g. when retiring a whole source."""
         with closing(self.connect()) as connection, connection:
-            cursor = connection.execute(
-                f"UPDATE {TABLE} SET active = 0, updated_at = datetime('now') "
-                f"WHERE active = 1 AND employee_id NOT IN ({placeholders})",
-                ids,
-            )
-            return cursor.rowcount
+            keys = list(self._open_versions(connection, spec))
+            self._close(connection, spec, keys, timestamp or now())
+        return len(keys)
 
-    def frame(self) -> pd.DataFrame:
-        """The whole mirror as a DataFrame indexed by employee_id."""
+    def frame(self, spec: TableSpec, as_of: str | None = None) -> pd.DataFrame:
+        """The table's state now, or as it was at `as_of`, indexed by business key."""
+        columns = ", ".join(spec.columns)
         with closing(self.connect()) as connection:
-            frame = pd.read_sql_query(
-                f"SELECT {', '.join(COLUMNS)} FROM {TABLE}", connection
+            if as_of is None:
+                frame = pd.read_sql_query(
+                    f"SELECT {columns} FROM {spec.current_view}", connection
+                )
+            else:
+                frame = pd.read_sql_query(
+                    f"SELECT {columns} FROM {spec.name} WHERE {AS_OF_PREDICATE}",
+                    connection,
+                    params={"as_of": as_of},
+                )
+        return normalize(spec, frame)
+
+    def history(self, spec: TableSpec, **key: str) -> pd.DataFrame:
+        """Every version of a table, or of one business key, oldest first."""
+        columns = ", ".join((*spec.columns, VALID_FROM, VALID_TO))
+        where = " AND ".join(f"{column} = :{column}" for column in key)
+        query = f"SELECT {columns} FROM {spec.name}"
+        if where:
+            query += f" WHERE {where}"
+        with closing(self.connect()) as connection:
+            return pd.read_sql_query(
+                f"{query} ORDER BY {', '.join((*spec.key, VALID_FROM))}",
+                connection,
+                params=dict(key),
             )
-        return normalize(frame)
 
-    def employees(self) -> list[Employee]:
-        return [Employee.from_mapping(row) for row in records(self.frame())]
+    def records(self, spec: TableSpec, as_of: str | None = None) -> list[Record]:
+        return [spec.record.from_mapping(row) for row in records(self.frame(spec, as_of))]
+
+    def directory(self) -> pd.DataFrame:
+        """The flattened employee/department/manager view over the open versions."""
+        with closing(self.connect()) as connection:
+            return pd.read_sql_query("SELECT * FROM employee_directory_current", connection)
+
+    def hierarchy_cycles(self) -> list[str]:
+        """Departments that are their own ancestor; empty for a well-formed tree."""
+        with closing(self.connect()) as connection:
+            return [str(row[0]) for row in connection.execute(CYCLE_QUERY)]
+
+    @staticmethod
+    def _key_of(spec: TableSpec, record: Record) -> tuple[str, ...]:
+        values = record.as_dict()
+        return tuple(str(values[column]) for column in spec.key)
+
+    @staticmethod
+    def _attributes_of(spec: TableSpec, record: Record) -> tuple[Any, ...]:
+        values = record.as_dict()
+        return tuple(_stored(values[column]) for column in spec.attributes)
+
+    @staticmethod
+    def _open_versions(
+        connection: sqlite3.Connection, spec: TableSpec
+    ) -> dict[tuple[str, ...], tuple[Any, ...]]:
+        cursor = connection.execute(
+            f"SELECT {', '.join(spec.columns)} FROM {spec.name} WHERE {VALID_TO} IS NULL"
+        )
+        key_size = len(spec.key)
+        return {
+            tuple(str(value) for value in row[:key_size]): tuple(row[key_size:])
+            for row in cursor
+        }
+
+    @staticmethod
+    def _close(
+        connection: sqlite3.Connection,
+        spec: TableSpec,
+        keys: Sequence[tuple[str, ...]],
+        moment: str,
+    ) -> None:
+        if not keys:
+            return
+        predicate = " AND ".join(f"{column} = ?" for column in spec.key)
+        connection.executemany(
+            f"UPDATE {spec.name} SET {VALID_TO} = ? "
+            f"WHERE {VALID_TO} IS NULL AND {predicate}",
+            [(moment, *key) for key in keys],
+        )
+
+    @staticmethod
+    def _open(
+        connection: sqlite3.Connection,
+        spec: TableSpec,
+        rows: Sequence[Record],
+        moment: str,
+    ) -> None:
+        if not rows:
+            return
+        columns = (*spec.columns, VALID_FROM)
+        placeholders = ", ".join("?" for _ in columns)
+        connection.executemany(
+            f"INSERT INTO {spec.name} ({', '.join(columns)}) VALUES ({placeholders})",
+            [
+                tuple(_stored(row.as_dict()[column]) for column in spec.columns) + (moment,)
+                for row in rows
+            ],
+        )
 
 
-def normalize(frame: pd.DataFrame) -> pd.DataFrame:
-    """Give a frame the canonical column set, dtypes and index."""
-    for column in COLUMNS:
+def normalize(spec: TableSpec, frame: pd.DataFrame) -> pd.DataFrame:
+    """Give a frame the table's column set, dtypes and index."""
+    for column in spec.columns:
         if column not in frame.columns:
             frame[column] = None
-    frame = frame.loc[:, COLUMNS].copy()
-    frame["active"] = frame["active"].map(lambda value: True if pd.isna(value) else bool(value))
-    for column in COLUMNS:
-        if column != "active":
+    frame = frame.loc[:, list(spec.columns)].copy()
+    for column in spec.columns:
+        if column == "active":
+            frame[column] = frame[column].map(lambda value: True if pd.isna(value) else bool(value))
+        else:
             frame[column] = frame[column].astype("string")
-    return frame.set_index("employee_id").sort_index()
+    return frame.set_index(list(spec.key)).sort_index()
+
+
+def to_frame(spec: TableSpec, rows: Iterable[Record]) -> pd.DataFrame:
+    return normalize(
+        spec, pd.DataFrame([row.as_dict() for row in rows], columns=list(spec.columns))
+    )
 
 
 def records(frame: pd.DataFrame) -> list[dict[str, Any]]:
@@ -118,5 +242,12 @@ def records(frame: pd.DataFrame) -> list[dict[str, Any]]:
     ]
 
 
-def to_frame(employees: Iterable[Employee]) -> pd.DataFrame:
-    return normalize(pd.DataFrame([employee.as_dict() for employee in employees], columns=COLUMNS))
+__all__ = [
+    "ChangeCounts",
+    "SqliteStore",
+    "TABLES",
+    "normalize",
+    "now",
+    "records",
+    "to_frame",
+]

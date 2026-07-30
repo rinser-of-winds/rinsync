@@ -1,7 +1,8 @@
-"""Read employees from the HR database (MSSQL).
+"""Read mirror records from the HR database (MSSQL).
 
-`OdbcHrSource` talks to MSSQL through pyodbc; the generic `HrSource` accepts any
-DB-API connection factory, which keeps the sync engine driver-agnostic and testable.
+`OdbcHrSource` talks to MSSQL through pyodbc; the generic `HrSource` accepts any DB-API
+connection factory, which keeps the sync engine driver-agnostic and testable. The SELECT
+and its WHERE criteria come from the criteria file.
 """
 
 from __future__ import annotations
@@ -12,22 +13,8 @@ from typing import Any, Protocol
 import pyodbc
 
 from employee_sync.config import HrConfig
-from employee_sync.models import Employee
-
-QUERY = """
-SELECT
-    CAST(e.EmployeeNumber AS NVARCHAR(64)) AS employee_id,
-    e.LoginName                            AS username,
-    e.WorkEmail                            AS email,
-    e.FullName                             AS display_name,
-    d.Name                                 AS department,
-    e.JobTitle                             AS title,
-    CAST(e.ManagerNumber AS NVARCHAR(64))  AS manager_id,
-    e.CostCenter                           AS cost_center,
-    CASE WHEN e.TerminationDate IS NULL THEN 1 ELSE 0 END AS active
-FROM dbo.Employee AS e
-LEFT JOIN dbo.Department AS d ON d.DepartmentId = e.DepartmentId
-"""
+from employee_sync.criteria import HrQuery
+from employee_sync.models import Record
 
 
 class DbapiConnection(Protocol):
@@ -39,30 +26,34 @@ class DbapiConnection(Protocol):
 
 
 class HrSource:
-    """HR facts (employment status, org data) read over any DB-API connection."""
+    """One configured HR query, yielding records of a single mirror table."""
 
     name = "hr"
 
     def __init__(
         self,
         connect: Callable[[], DbapiConnection],
-        query: str = QUERY,
+        query: HrQuery,
+        record: type[Record],
     ) -> None:
         self._connect = connect
         self._query = query
+        self._record = record
+        self._key = record.field_names()[0]
 
-    def fetch(self) -> Iterator[Employee]:
+    def fetch(self) -> Iterator[Record]:
         connection = self._connect()
         try:
             cursor = connection.cursor()
-            cursor.execute(self._query)
+            cursor.execute(self._query.statement)
             columns = [column[0] for column in cursor.description]
             for row in cursor:
-                record = dict(zip(columns, row, strict=True))
-                if not record.get("employee_id"):
+                values = dict(zip(columns, row, strict=True))
+                if not values.get(self._key):
                     continue
-                record["active"] = bool(record.get("active", 1))
-                yield Employee.from_mapping(record)
+                if "active" in values:
+                    values["active"] = bool(values["active"])
+                yield self._record.from_mapping(values)
         finally:
             connection.close()
 
@@ -70,15 +61,20 @@ class HrSource:
 class OdbcHrSource(HrSource):
     """HrSource wired to MSSQL through pyodbc."""
 
-    def __init__(self, config: HrConfig, query: str = QUERY) -> None:
-        super().__init__(connect=lambda: _odbc_connect(config), query=query)
+    def __init__(self, config: HrConfig, query: HrQuery, record: type[Record]) -> None:
+        super().__init__(connect=odbc_connector(config), query=query, record=record)
 
 
-def _odbc_connect(config: HrConfig) -> DbapiConnection:
-    parts = [config.odbc_dsn.rstrip(";")]
-    if config.user:
-        parts.append(f"UID={config.user}")
-    if config.password:
-        parts.append(f"PWD={config.password}")
-    connection: DbapiConnection = pyodbc.connect(";".join(parts))
-    return connection
+def odbc_connector(config: HrConfig) -> Callable[[], DbapiConnection]:
+    """A connection factory for the configured MSSQL instance."""
+
+    def connect() -> DbapiConnection:
+        parts = [config.odbc_dsn.rstrip(";")]
+        if config.user:
+            parts.append(f"UID={config.user}")
+        if config.password:
+            parts.append(f"PWD={config.password}")
+        connection: DbapiConnection = pyodbc.connect(";".join(parts))
+        return connection
+
+    return connect
