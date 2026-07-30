@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
-from employee_sync.models import LEAD, Department, Employee, Position
+import pytest
+
+from employee_sync.models import LEAD, MEMBER, Department, Employee, Position
 from employee_sync.schema import DEPARTMENTS, EMPLOYEES, POSITIONS
 from employee_sync.store import SqliteStore
 
@@ -78,6 +81,44 @@ def test_department_tree_and_positions(tmp_path: Path) -> None:
     assert directory.loc["1", "manager_id"] == "1"
     assert directory.loc["1", "role"] == LEAD
     assert store.hierarchy_cycles() == []
+
+
+def test_one_employee_can_hold_several_positions(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.apply(
+        DEPARTMENTS,
+        [
+            Department(department_id="eng", name="Engineering"),
+            Department(department_id="ops", name="Operations"),
+        ],
+    )
+    store.apply(EMPLOYEES, [Employee(employee_id="1", display_name="Ada")])
+    store.apply(
+        POSITIONS,
+        [
+            Position(position_id="eng-lead", department_id="eng", role=LEAD, employee_id="1"),
+            Position(position_id="ops-lead", department_id="ops", role=LEAD, employee_id="1"),
+            Position(position_id="eng-1", department_id="eng", role=MEMBER, employee_id="1"),
+        ],
+    )
+
+    seats = store.directory().set_index(["department_id", "role"])
+    assert sorted(seats.index) == [("eng", LEAD), ("eng", MEMBER), ("ops", LEAD)]
+    assert set(seats["employee_id"]) == {"1"}
+
+
+def test_a_department_cannot_have_two_open_leadership_seats(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.apply(DEPARTMENTS, [Department(department_id="eng")])
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store.apply(
+            POSITIONS,
+            [
+                Position(position_id="eng-lead", department_id="eng", role=LEAD),
+                Position(position_id="eng-lead-2", department_id="eng", role=LEAD),
+            ],
+        )
 
 
 def test_hierarchy_cycles_are_reported(tmp_path: Path) -> None:

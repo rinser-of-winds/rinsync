@@ -38,8 +38,12 @@ history contains real changes only.
 | Table | Meaning |
 | --- | --- |
 | `departments` | tree nodes; `parent_department_id` is the single superior department |
-| `positions` | seats in a department: `role = 'lead'` (at most one, enforced by a partial unique index) or `role = 'member'` (many), each optionally occupied by an employee |
+| `positions` | seats in a department: `role = 'lead'` (at most one open seat per department, enforced by a partial unique index) or `role = 'member'` (many), each optionally occupied by an employee |
 | `employees` | the people; their department and manager follow from the position they occupy |
+
+One employee may occupy any number of seats simultaneously -- several leadership seats
+in different departments, several memberships, or a mix: `positions.employee_id` is a
+plain, non-unique column, so each seat is its own independently versioned row.
 
 An org change is therefore one new `positions` version, not a rewrite of employee rows.
 `employee-sync check` (and every `pull`) verifies with a recursive CTE that the
