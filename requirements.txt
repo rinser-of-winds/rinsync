@@ -1,0 +1,6 @@
+pandas>=2.0
+requests>=2.31
+ldap3>=2.9.1
+pyodbc>=5.1
+# sqlite3 is part of the Python standard library -- nothing to install.
+# pyodbc also needs a system driver, e.g. msodbcsql18 ("ODBC Driver 18 for SQL Server").
