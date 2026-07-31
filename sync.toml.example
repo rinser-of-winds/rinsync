@@ -8,7 +8,9 @@
 #
 # Copy to sync.toml (or point at it with --criteria / CRITERIA_FILE).
 
-[ldap.employees]
+# LDAP is searched for users only -- departments and positions come from the HR
+# database, so [ldap.<anything else>] is rejected.
+[ldap]
 # Defaults to LDAP_BASE_DN when omitted.
 base_dn = "ou=people,dc=example,dc=com"
 combine = "and"
@@ -21,21 +23,12 @@ criteria = [
 page_size = 500
 
 # Directory attribute -> mirror column. Remove the block to keep the defaults.
-[ldap.employees.attributes]
+[ldap.attributes]
 employeeNumber = "employee_id"
 uid            = "username"
 mail           = "email"
 displayName    = "display_name"
 title          = "title"
-
-# LDAP is only asked for departments if this section is present.
-[ldap.departments]
-base_dn = "ou=departments,dc=example,dc=com"
-criteria = ["(objectClass=organizationalUnit)"]
-
-[ldap.departments.attributes]
-ou          = "department_id"
-description = "name"
 
 [hr.employees]
 combine = "and"

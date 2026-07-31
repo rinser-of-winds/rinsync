@@ -5,7 +5,8 @@ The mirror is filled from two upstream systems of record:
 
 - **HR database (MSSQL)** -- employment and org facts (department tree, positions,
   titles, terminations), via `pyodbc`.
-- **LDAP** -- identity attributes (`uid`, `mail`, `displayName`, ...), via `ldap3`.
+- **LDAP** -- users only: identity attributes (`uid`, `mail`, `displayName`, ...), via
+  `ldap3`. The directory is never asked about the organization.
 
 ```
 MSSQL --\                                     (diff)
@@ -13,7 +14,8 @@ MSSQL --\                                     (diff)
 LDAP ---/       (valid_from / valid_to)
 ```
 
-HR wins on conflicts; LDAP only fills fields HR left empty.
+The department tree and all positions come exclusively from HR; for employees both
+sources contribute, HR winning on conflicts and LDAP only filling fields HR left empty.
 
 ## Everything is versioned, nothing is overwritten
 
@@ -58,7 +60,7 @@ Two files, deliberately separated:
   editor; no code change is needed to add or drop criteria.
 
 ```toml
-[ldap.employees]
+[ldap]                                # users only; [ldap.departments] etc. are rejected
 combine = "and"                       # or "or"
 criteria = [
   "(objectClass=person)",
@@ -73,10 +75,10 @@ criteria = [
 ]
 ```
 
-Every mirror table has its own `[ldap.<table>]` / `[hr.<table>]` section, each accepting
-`criteria`, `combine`, an attribute map (LDAP) or a `select` override with a `{where}`
-placeholder (HR), and `enabled = false` to switch that source off. Missing sections fall
-back to the built-in defaults in `employee_sync/criteria.py`.
+Each mirror table has its own `[hr.<table>]` section and LDAP has the single `[ldap]`
+one, accepting `criteria`, `combine`, an attribute map (LDAP) or a `select` override with
+a `{where}` placeholder (HR), and `enabled = false` to switch that source off. Missing
+sections fall back to the built-in defaults in `employee_sync/criteria.py`.
 
 Transport encryption is mandatory: the LDAP URI is either `ldaps://` or upgraded with
 StartTLS (certificates validated against `LDAP_CA_CERTS`), and `HR_ODBC_DSN` is rejected

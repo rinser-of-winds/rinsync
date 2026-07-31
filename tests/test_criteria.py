@@ -5,14 +5,14 @@ from pathlib import Path
 import pytest
 
 from employee_sync.criteria import Criteria, CriteriaError, Settings
-from employee_sync.schema import EMPLOYEES, POSITIONS
+from employee_sync.schema import DEPARTMENTS, EMPLOYEES, POSITIONS
 
 CRITERIA_FILE = """
-[ldap.employees]
+[ldap]
 base_dn = "ou=people,dc=example,dc=com"
 criteria = ["(objectClass=person)", "(employeeNumber=*)"]
 
-[ldap.employees.attributes]
+[ldap.attributes]
 employeeNumber = "employee_id"
 uid = "username"
 
@@ -64,6 +64,15 @@ def test_settings_are_read_from_the_criteria_file(tmp_path: Path) -> None:
     assert "{where}" not in query.statement
 
     assert settings.hr_query(POSITIONS) is None
+    assert settings.ldap_search(DEPARTMENTS) is None
+
+
+def test_ldap_sections_other_than_users_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "sync.toml"
+    path.write_text('[ldap.departments]\ncriteria = ["(ou=*)"]\n', encoding="utf-8")
+
+    with pytest.raises(CriteriaError, match="users only"):
+        Settings.load(path)
 
 
 def test_defaults_apply_without_a_criteria_file(tmp_path: Path) -> None:

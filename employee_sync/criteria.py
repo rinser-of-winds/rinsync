@@ -97,24 +97,16 @@ class HrQuery:
         return f"{self.select.rstrip().rstrip(';')}\n{where}".rstrip()
 
 
-DEFAULT_LDAP_ATTRIBUTES: dict[str, dict[str, str]] = {
-    EMPLOYEES.name: {
-        "employeeNumber": "employee_id",
-        "uid": "username",
-        "mail": "email",
-        "displayName": "display_name",
-        "title": "title",
-    },
-    DEPARTMENTS.name: {
-        "ou": "department_id",
-        "description": "name",
-    },
+# LDAP is a user directory only: departments and positions come from the HR database.
+DEFAULT_LDAP_ATTRIBUTES: dict[str, str] = {
+    "employeeNumber": "employee_id",
+    "uid": "username",
+    "mail": "email",
+    "displayName": "display_name",
+    "title": "title",
 }
 
-DEFAULT_LDAP_FILTERS: dict[str, str] = {
-    EMPLOYEES.name: "(&(objectClass=person)(employeeNumber=*))",
-    DEPARTMENTS.name: "(objectClass=organizationalUnit)",
-}
+DEFAULT_LDAP_FILTER = "(&(objectClass=person)(employeeNumber=*))"
 
 DEFAULT_HR_SELECTS: dict[str, str] = {
     EMPLOYEES.name: """
@@ -154,11 +146,12 @@ FROM dbo.Position AS p
 class Settings:
     """Everything the criteria file controls, keyed by mirror table name."""
 
-    ldap: Mapping[str, LdapSearch]
+    ldap: LdapSearch | None
     hr: Mapping[str, HrQuery]
 
     def ldap_search(self, spec: TableSpec) -> LdapSearch | None:
-        return self.ldap.get(spec.name)
+        """Only the employees table has an LDAP source."""
+        return self.ldap if spec.name == EMPLOYEES.name else None
 
     def hr_query(self, spec: TableSpec) -> HrQuery | None:
         return self.hr.get(spec.name)
@@ -172,30 +165,39 @@ class Settings:
             with file.open("rb") as handle:
                 document = tomllib.load(handle)
         return cls(
-            ldap=_ldap_searches(document.get("ldap", {}), default_base_dn),
+            ldap=_ldap_search(document.get("ldap", {}), default_base_dn),
             hr=_hr_queries(document.get("hr", {})),
         )
 
 
-def _ldap_searches(
+LDAP_KEYS = frozenset({"attributes", "base_dn", "combine", "criteria", "enabled", "page_size"})
+
+
+def _ldap_search(
     section: Mapping[str, Any], default_base_dn: str | None
-) -> dict[str, LdapSearch]:
-    searches: dict[str, LdapSearch] = {}
-    for table, defaults in DEFAULT_LDAP_ATTRIBUTES.items():
-        configured = section.get(table)
-        if configured is None and table != EMPLOYEES.name:
-            continue
-        configured = configured or {}
-        if configured.get("enabled") is False:
-            continue
-        searches[table] = LdapSearch(
-            attributes=dict(configured.get("attributes", defaults)),
-            base_dn=configured.get("base_dn", default_base_dn),
-            criteria=Criteria.from_toml(configured),
-            default_filter=DEFAULT_LDAP_FILTERS[table],
-            page_size=int(configured.get("page_size", 500)),
+) -> LdapSearch | None:
+    """The single user search, written either as [ldap] or as [ldap.employees]."""
+    if EMPLOYEES.name in section:
+        configured = section[EMPLOYEES.name] or {}
+        unexpected = set(section) - {EMPLOYEES.name}
+    else:
+        configured = section
+        unexpected = set(section) - LDAP_KEYS
+    if unexpected:
+        raise CriteriaError(
+            "LDAP is searched for users only; move "
+            f"{', '.join(f'[ldap.{name}]' for name in sorted(unexpected))} "
+            "to the [hr] section"
         )
-    return searches
+    if configured.get("enabled") is False:
+        return None
+    return LdapSearch(
+        attributes=dict(configured.get("attributes", DEFAULT_LDAP_ATTRIBUTES)),
+        base_dn=configured.get("base_dn", default_base_dn),
+        criteria=Criteria.from_toml(configured),
+        default_filter=DEFAULT_LDAP_FILTER,
+        page_size=int(configured.get("page_size", 500)),
+    )
 
 
 def _hr_queries(section: Mapping[str, Any]) -> dict[str, HrQuery]:
