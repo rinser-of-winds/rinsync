@@ -67,7 +67,25 @@ class SqliteStore:
 
     def initialize(self) -> None:
         with closing(self.connect()) as connection, connection:
+            self._add_new_columns(connection)
             connection.executescript(DDL)
+
+    @staticmethod
+    def _add_new_columns(connection: sqlite3.Connection) -> None:
+        """Bring a mirror created by an older version up to the current column set."""
+        for spec in TABLES:
+            present = {
+                str(row["name"])
+                for row in connection.execute(f"PRAGMA table_info({spec.name})")
+            }
+            if not present:
+                continue
+            for column in spec.columns:
+                if column not in present:
+                    connection.execute(
+                        f"ALTER TABLE {spec.name} "
+                        f"ADD COLUMN {column} {spec.column_type(column)}"
+                    )
 
     def apply(
         self,
@@ -220,9 +238,13 @@ def normalize(spec: TableSpec, frame: pd.DataFrame) -> pd.DataFrame:
         if column not in frame.columns:
             frame[column] = None
     frame = frame.loc[:, list(spec.columns)].copy()
+    booleans = spec.booleans
     for column in spec.columns:
-        if column == "active":
-            frame[column] = frame[column].map(lambda value: True if pd.isna(value) else bool(value))
+        if column in booleans:
+            default = column == "active"
+            frame[column] = frame[column].map(
+                lambda value, default=default: default if pd.isna(value) else bool(value)
+            )
         else:
             frame[column] = frame[column].astype("string")
     return frame.set_index(list(spec.key)).sort_index()

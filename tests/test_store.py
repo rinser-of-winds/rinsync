@@ -121,6 +121,79 @@ def test_a_department_cannot_have_two_open_leadership_seats(tmp_path: Path) -> N
         )
 
 
+def test_publication_flags_combine_employee_and_department(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.apply(
+        DEPARTMENTS,
+        [
+            Department(department_id="eng", name="Engineering"),
+            Department(department_id="ops", name="Operations", shorten_all_first_names=True),
+            Department(department_id="sec", name="Security", hide_all_employees=True),
+        ],
+    )
+    store.apply(
+        EMPLOYEES,
+        [
+            Employee(employee_id="1"),
+            Employee(employee_id="2", hide_first_name=True),
+            Employee(employee_id="3"),
+            Employee(employee_id="4", hide_employee=True),
+        ],
+    )
+    store.apply(
+        POSITIONS,
+        [
+            Position(position_id="eng-1", department_id="eng", employee_id="1"),
+            Position(position_id="eng-2", department_id="eng", employee_id="2"),
+            Position(position_id="ops-1", department_id="ops", employee_id="3"),
+            Position(position_id="sec-1", department_id="sec", employee_id="4"),
+        ],
+    )
+
+    directory = store.directory().set_index("employee_id")
+    assert list(directory.loc[["1", "2", "3", "4"], "first_name_rule"]) == [
+        "full",
+        "hide",
+        "shorten",
+        "full",
+    ]
+    assert list(directory.loc[["1", "2", "3", "4"], "visible"]) == [1, 1, 1, 0]
+
+    assert store.frame(EMPLOYEES).loc["2", "hide_first_name"]
+    assert not store.frame(DEPARTMENTS).loc["eng", "hide_department"]
+
+
+def test_a_mirror_from_an_older_version_gains_the_new_columns(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as legacy:
+        legacy.executescript(
+            """
+            CREATE TABLE employees (
+                version_id INTEGER PRIMARY KEY,
+                employee_id TEXT NOT NULL,
+                username TEXT,
+                email TEXT,
+                display_name TEXT,
+                title TEXT,
+                cost_center TEXT,
+                active INTEGER NOT NULL DEFAULT 1,
+                valid_from TEXT NOT NULL,
+                valid_to TEXT
+            );
+            INSERT INTO employees (employee_id, username, valid_from)
+            VALUES ('1', 'ada', '2026-01-01');
+            """
+        )
+
+    store = SqliteStore(path)
+    store.initialize()
+
+    mirrored = store.frame(EMPLOYEES)
+    assert mirrored.loc["1", "username"] == "ada"
+    assert not mirrored.loc["1", "hide_employee"]
+    assert mirrored.loc["1", "active"]
+
+
 def test_hierarchy_cycles_are_reported(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     store.apply(

@@ -34,18 +34,46 @@ class TableSpec:
     def current_view(self) -> str:
         return f"{self.name}_current"
 
+    @property
+    def booleans(self) -> frozenset[str]:
+        return self.record.boolean_fields()
+
+    def column_type(self, column: str) -> str:
+        """The SQLite declaration used when adding the column to an older mirror."""
+        if column not in self.booleans:
+            return "TEXT"
+        default = 1 if column == "active" else 0
+        return f"INTEGER NOT NULL DEFAULT {default}"
+
 
 EMPLOYEES = TableSpec(
     name="employees",
     key=("employee_id",),
-    attributes=("username", "email", "display_name", "title", "cost_center", "active"),
+    attributes=(
+        "username",
+        "email",
+        "display_name",
+        "title",
+        "cost_center",
+        "active",
+        "shorten_first_name",
+        "hide_first_name",
+        "hide_employee",
+    ),
     record=Employee,
 )
 
 DEPARTMENTS = TableSpec(
     name="departments",
     key=("department_id",),
-    attributes=("name", "parent_department_id"),
+    attributes=(
+        "name",
+        "parent_department_id",
+        "shorten_all_first_names",
+        "hide_all_first_names",
+        "hide_all_employees",
+        "hide_department",
+    ),
     record=Department,
 )
 
@@ -68,6 +96,10 @@ CREATE TABLE IF NOT EXISTS employees (
     title        TEXT,
     cost_center  TEXT,
     active       INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    -- Publication rules for consumers of the directory.
+    shorten_first_name INTEGER NOT NULL DEFAULT 0 CHECK (shorten_first_name IN (0, 1)),
+    hide_first_name    INTEGER NOT NULL DEFAULT 0 CHECK (hide_first_name IN (0, 1)),
+    hide_employee      INTEGER NOT NULL DEFAULT 0 CHECK (hide_employee IN (0, 1)),
     valid_from   TEXT NOT NULL,
     valid_to     TEXT,
     CHECK (valid_to IS NULL OR valid_to >= valid_from)
@@ -78,6 +110,12 @@ CREATE TABLE IF NOT EXISTS departments (
     department_id        TEXT NOT NULL,
     name                 TEXT,
     parent_department_id TEXT,
+    -- Department-wide publication rules, applying to everyone holding a position here.
+    shorten_all_first_names INTEGER NOT NULL DEFAULT 0
+        CHECK (shorten_all_first_names IN (0, 1)),
+    hide_all_first_names    INTEGER NOT NULL DEFAULT 0 CHECK (hide_all_first_names IN (0, 1)),
+    hide_all_employees      INTEGER NOT NULL DEFAULT 0 CHECK (hide_all_employees IN (0, 1)),
+    hide_department         INTEGER NOT NULL DEFAULT 0 CHECK (hide_department IN (0, 1)),
     valid_from           TEXT NOT NULL,
     valid_to             TEXT,
     CHECK (parent_department_id IS NULL OR parent_department_id <> department_id),
@@ -110,15 +148,23 @@ CREATE INDEX IF NOT EXISTS employees_history_idx ON employees (employee_id, vali
 CREATE INDEX IF NOT EXISTS departments_parent_idx ON departments (parent_department_id);
 CREATE INDEX IF NOT EXISTS positions_employee_idx ON positions (employee_id);
 
-CREATE VIEW IF NOT EXISTS employees_current AS
+-- Views are recreated on every initialize() so they follow the columns above.
+DROP VIEW IF EXISTS employee_directory_current;
+DROP VIEW IF EXISTS employees_current;
+DROP VIEW IF EXISTS departments_current;
+DROP VIEW IF EXISTS positions_current;
+
+CREATE VIEW employees_current AS
     SELECT * FROM employees WHERE valid_to IS NULL;
-CREATE VIEW IF NOT EXISTS departments_current AS
+CREATE VIEW departments_current AS
     SELECT * FROM departments WHERE valid_to IS NULL;
-CREATE VIEW IF NOT EXISTS positions_current AS
+CREATE VIEW positions_current AS
     SELECT * FROM positions WHERE valid_to IS NULL;
 
--- Flattened "who works where, under whom" view over the open versions.
-CREATE VIEW IF NOT EXISTS employee_directory_current AS
+-- Flattened "who works where, under whom" view over the open versions. `visible` and
+-- `first_name_rule` fold an employee's own publication flags together with those of the
+-- department their position belongs to.
+CREATE VIEW employee_directory_current AS
     SELECT
         e.employee_id,
         e.username,
@@ -131,7 +177,19 @@ CREATE VIEW IF NOT EXISTS employee_directory_current AS
         d.name AS department_name,
         d.parent_department_id,
         p.role,
-        lead.employee_id AS manager_id
+        lead.employee_id AS manager_id,
+        CASE
+            WHEN e.hide_employee = 1 THEN 0
+            WHEN COALESCE(d.hide_all_employees, 0) = 1 THEN 0
+            WHEN COALESCE(d.hide_department, 0) = 1 THEN 0
+            ELSE 1
+        END AS visible,
+        CASE
+            WHEN e.hide_first_name = 1 OR COALESCE(d.hide_all_first_names, 0) = 1 THEN 'hide'
+            WHEN e.shorten_first_name = 1 OR COALESCE(d.shorten_all_first_names, 0) = 1
+                THEN 'shorten'
+            ELSE 'full'
+        END AS first_name_rule
     FROM employees_current AS e
     LEFT JOIN positions_current AS p ON p.employee_id = e.employee_id
     LEFT JOIN departments_current AS d ON d.department_id = p.department_id

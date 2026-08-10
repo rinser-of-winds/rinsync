@@ -117,7 +117,10 @@ SELECT
     e.FullName                             AS display_name,
     e.JobTitle                             AS title,
     e.CostCenter                           AS cost_center,
-    CASE WHEN e.TerminationDate IS NULL THEN 1 ELSE 0 END AS active
+    CASE WHEN e.TerminationDate IS NULL THEN 1 ELSE 0 END AS active,
+    e.ShortenFirstName                     AS shorten_first_name,
+    e.HideFirstName                        AS hide_first_name,
+    e.HideEmployee                         AS hide_employee
 FROM dbo.Employee AS e
 {where}
 """,
@@ -125,7 +128,11 @@ FROM dbo.Employee AS e
 SELECT
     CAST(d.DepartmentId AS NVARCHAR(64))       AS department_id,
     d.Name                                     AS name,
-    CAST(d.ParentDepartmentId AS NVARCHAR(64)) AS parent_department_id
+    CAST(d.ParentDepartmentId AS NVARCHAR(64)) AS parent_department_id,
+    d.ShortenAllFirstNames                     AS shorten_all_first_names,
+    d.HideAllFirstNames                        AS hide_all_first_names,
+    d.HideAllEmployees                         AS hide_all_employees,
+    d.HideDepartment                           AS hide_department
 FROM dbo.Department AS d
 {where}
 """,

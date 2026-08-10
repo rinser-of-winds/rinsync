@@ -40,6 +40,7 @@ class HrSource:
         self._query = query
         self._record = record
         self._key = record.field_names()[0]
+        self._booleans = record.boolean_fields()
 
     def fetch(self) -> Iterator[Record]:
         connection = self._connect()
@@ -51,8 +52,8 @@ class HrSource:
                 values = dict(zip(columns, row, strict=True))
                 if not values.get(self._key):
                     continue
-                if "active" in values:
-                    values["active"] = bool(values["active"])
+                for column in self._booleans.intersection(values):
+                    values[column] = bool(values[column])
                 yield self._record.from_mapping(values)
         finally:
             connection.close()

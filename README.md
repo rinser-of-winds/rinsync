@@ -51,6 +51,29 @@ An org change is therefore one new `positions` version, not a rewrite of employe
 `employee-sync check` (and every `pull`) verifies with a recursive CTE that the
 department graph is still a tree.
 
+## Publication flags
+
+Both `employees` and `departments` carry boolean flags telling consumers of the directory
+how a person may be shown. They are versioned like every other column, so a change of
+policy is traceable too.
+
+| Table | Flags |
+| --- | --- |
+| `employees` | `shorten_first_name`, `hide_first_name`, `hide_employee` |
+| `departments` | `shorten_all_first_names`, `hide_all_first_names`, `hide_all_employees`, `hide_department` |
+
+The department flags apply to everyone holding a position in that department, and
+`employee_directory_current` resolves the two levels into two derived columns: hiding
+wins over shortening, and either level can trigger a rule.
+
+| Column | Meaning |
+| --- | --- |
+| `visible` | 0 when the employee is hidden, their department hides all employees, or the department itself is hidden |
+| `first_name_rule` | `hide`, `shorten` or `full` |
+
+A mirror created before these columns existed is migrated in place on the next
+`initialize()` -- the new columns are added with `ALTER TABLE`, defaulting to false.
+
 ## Configuration
 
 Two files, deliberately separated:
